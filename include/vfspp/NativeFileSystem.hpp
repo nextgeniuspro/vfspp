@@ -40,6 +40,28 @@ public:
     }
 
     /*
+     * Leave the given alias-relative paths ("build", "Library/imports") out of the listing
+     * Initialize builds: neither they nor anything below them is walked or enumerated.
+     * Files under them stay reachable by path (OpenFile, IsFileExists, RemoveFile, ...),
+     * because a lookup that misses the listing consults the disk. "*" lists nothing at
+     * all. Call before Initialize.
+     */
+    void SetExcludedPaths(std::vector<std::string> aliasRelativePaths)
+    {
+        [[maybe_unused]] auto lock = ThreadingPolicy::Lock(m_Mutex);
+        m_ExcludedPaths = std::move(aliasRelativePaths);
+        for (std::string& path : m_ExcludedPaths) {
+            std::replace(path.begin(), path.end(), '\\', '/');
+            while (!path.empty() && path.front() == '/') {
+                path.erase(path.begin());
+            }
+            while (!path.empty() && path.back() == '/') {
+                path.pop_back();
+            }
+        }
+    }
+
+    /*
      * Initialize filesystem, call this method as soon as possible
      */
     [[nodiscard]]
@@ -89,7 +111,9 @@ public:
     }
     
     /*
-     * Retrieve all files in filesystem. Heavy operation, avoid calling this often
+     * Retrieve all files in filesystem. Heavy operation, avoid calling this often.
+     * Lists what Initialize walked (minus excluded paths) plus every path a lookup
+     * adopted since; files other processes wrote and nobody asked for are not in it.
      */
     [[nodiscard]]
     virtual EntriesList GetEntriesList(bool excludeDirectories = true) const override
@@ -298,24 +322,23 @@ private:
         }
 
         const EntryInfo fileInfo(AliasPathImpl(), BasePathImpl(), virtualPath);
-        const auto it = m_Entries.find(fileInfo.VirtualPath());
-        if (it != m_Entries.end() && it->second.Info.IsDirectory()) {
+        Entry* found = FindOrAdopt(fileInfo.VirtualPath());
+        if (found != nullptr && found->Info.IsDirectory()) {
             return nullptr;
         }
 
-        if (it == m_Entries.end() && requestWrite) {
-            if (!EnsureDirectoryExists(ParentPath(fileInfo.NativePath()))) {
+        if (found == nullptr && requestWrite) {
+            if (!IsPathOnAlias(fileInfo.VirtualPath()) || !EnsureDirectoryExists(ParentPath(fileInfo.NativePath()))) {
                 return nullptr;
             }
             InsertMissingDirectoryEntries(fileInfo.VirtualPath());
-            m_Entries.emplace(fileInfo.VirtualPath(), Entry(fileInfo));
+            found = &m_Entries.emplace(fileInfo.VirtualPath(), Entry(fileInfo)).first->second;
         }
 
-        const auto entryIt = m_Entries.find(fileInfo.VirtualPath());
-        if (entryIt == m_Entries.end()) {
+        if (found == nullptr) {
             return nullptr;
         }
-        auto& entry = entryIt->second;
+        auto& entry = *found;
 
         if (entry.Info.IsDirectory()) {
             return nullptr;
@@ -323,6 +346,11 @@ private:
 
         NativeFilePtr file = std::make_shared<NativeFile>(entry.Info);
         if (!file || !file->Open(mode)) {
+            // A listed file that is gone from the disk: forget it, so the listing
+            // does not keep promising a file nobody can open.
+            if (!requestWrite && !fs::exists(entry.Info.NativePath())) {
+                m_Entries.erase(fileInfo.VirtualPath());
+            }
             return nullptr;
         }
 
@@ -343,15 +371,15 @@ private:
         }
 
         const EntryInfo fileInfo(AliasPathImpl(), BasePathImpl(), virtualPath);
-        auto it = m_Entries.find(fileInfo.VirtualPath());
-        if (it == m_Entries.end() || it->second.Info.IsDirectory()) {
+        Entry* found = FindOrAdopt(fileInfo.VirtualPath());
+        if (found == nullptr || found->Info.IsDirectory()) {
             return false;
         }
 
         CloseOpenedHandlesForPrefix(fileInfo.VirtualPath());
 
-        const std::string nativePath = it->second.Info.NativePath();
-        m_Entries.erase(it);
+        const std::string nativePath = found->Info.NativePath();
+        m_Entries.erase(fileInfo.VirtualPath());
 
         return fs::remove(nativePath);
     }
@@ -370,13 +398,12 @@ private:
         const EntryInfo srcPath(AliasPathImpl(), BasePathImpl(), srcVirtualPath);
         const EntryInfo dstPath(AliasPathImpl(), BasePathImpl(), dstVirtualPath);
 
-        const auto srcIt = m_Entries.find(srcPath.VirtualPath());
-        if (srcIt == m_Entries.end() || srcIt->second.Info.IsDirectory()) {
+        const Entry* srcEntry = FindOrAdopt(srcPath.VirtualPath());
+        if (srcEntry == nullptr || srcEntry->Info.IsDirectory()) {
             return false;
         }
 
-        const auto dstIt = m_Entries.find(dstPath.VirtualPath());
-        if (dstIt != m_Entries.end() && !overwrite) {
+        if (FindOrAdopt(dstPath.VirtualPath()) != nullptr && !overwrite) {
             return false;
         }
 
@@ -415,20 +442,19 @@ private:
         const EntryInfo srcPath(AliasPathImpl(), BasePathImpl(), srcVirtualPath);
         const EntryInfo dstPath(AliasPathImpl(), BasePathImpl(), dstVirtualPath);
 
-        const auto srcIt = m_Entries.find(srcPath.VirtualPath());
-        if (srcIt == m_Entries.end() || srcIt->second.Info.IsDirectory()) {
+        const Entry* srcEntry = FindOrAdopt(srcPath.VirtualPath());
+        if (srcEntry == nullptr || srcEntry->Info.IsDirectory()) {
             return false;
         }
 
-        const auto dstIt = m_Entries.find(dstPath.VirtualPath());
-        if (dstIt != m_Entries.end()) {
+        if (FindOrAdopt(dstPath.VirtualPath()) != nullptr) {
             return false;
         }
 
         if (!EnsureDirectoryExists(ParentPath(dstPath.NativePath()))) {
             return false;
         }
-        
+
         std::error_code ec;
         fs::rename(srcPath.NativePath(), dstPath.NativePath(), ec);
         if (ec) {
@@ -436,7 +462,7 @@ private:
         }
 
         InsertMissingDirectoryEntries(dstPath.VirtualPath());
-        m_Entries.erase(srcIt);
+        m_Entries.erase(srcPath.VirtualPath());
         m_Entries.insert({dstPath.VirtualPath(), Entry(dstPath)});
         return true;
     }
@@ -456,9 +482,14 @@ private:
             return true;
         }
 
-        const auto existingIt = m_Entries.find(directoryInfo.VirtualPath());
-        if (existingIt != m_Entries.end()) {
-            return existingIt->second.Info.IsDirectory();
+        if (const Entry* existing = FindOrAdopt(directoryInfo.VirtualPath()); existing != nullptr) {
+            // A listed folder deleted behind our back is made again below.
+            if (existing->Info.IsDirectory() && fs::is_directory(existing->Info.NativePath())) {
+                return true;
+            }
+            if (existing->Info.IsFile()) {
+                return false;
+            }
         }
 
         if (!EnsureDirectoryExists(directoryInfo.NativePath())) {
@@ -480,10 +511,10 @@ private:
         }
 
         const EntryInfo directoryInfo(AliasPathImpl(), BasePathImpl(), virtualPath, EntryType::Directory);
-        auto it = m_Entries.find(directoryInfo.VirtualPath());
-        if (it == m_Entries.end() || it->second.Info.IsFile()) {
+        if (const Entry* found = FindOrAdopt(directoryInfo.VirtualPath()); found == nullptr || found->Info.IsFile()) {
             return false;
         }
+        auto it = m_Entries.find(directoryInfo.VirtualPath());
 
         const auto descendants = CollectDescendantPaths(directoryInfo.VirtualPath());
         if (!recursive && !descendants.empty()) {
@@ -519,12 +550,11 @@ private:
         const EntryInfo srcInfo(AliasPathImpl(), BasePathImpl(), srcVirtualPath, EntryType::Directory);
         const EntryInfo dstInfo(AliasPathImpl(), BasePathImpl(), dstVirtualPath, EntryType::Directory);
 
-        const auto srcIt = m_Entries.find(srcInfo.VirtualPath());
-        if (srcIt == m_Entries.end() || srcIt->second.Info.IsFile()) {
+        if (const Entry* src = FindOrAdopt(srcInfo.VirtualPath()); src == nullptr || src->Info.IsFile()) {
             return false;
         }
 
-        if (m_Entries.find(dstInfo.VirtualPath()) != m_Entries.end()) {
+        if (FindOrAdopt(dstInfo.VirtualPath()) != nullptr) {
             return false;
         }
 
@@ -568,26 +598,26 @@ private:
     inline bool IsFileExistsImpl(const std::string& virtualPath) const
     {
         const EntryInfo fileInfo(AliasPathImpl(), BasePathImpl(), virtualPath);
-        const auto fileIt = m_Entries.find(fileInfo.VirtualPath());
-        return fileIt != m_Entries.end() && fileIt->second.Info.IsFile() && fs::is_regular_file(fileIt->second.Info.NativePath());
+        const Entry* found = FindOrAdopt(fileInfo.VirtualPath());
+        return found != nullptr && found->Info.IsFile() && fs::is_regular_file(found->Info.NativePath());
     }
 
     inline bool IsDirectoryExistsImpl(const std::string& virtualPath) const
     {
         const EntryInfo directoryInfo(AliasPathImpl(), BasePathImpl(), virtualPath, EntryType::Directory);
-        const auto it = m_Entries.find(directoryInfo.VirtualPath());
-        return it != m_Entries.end() && it->second.Info.IsDirectory() && fs::is_directory(it->second.Info.NativePath());
+        const Entry* found = FindOrAdopt(directoryInfo.VirtualPath());
+        return found != nullptr && found->Info.IsDirectory() && fs::is_directory(found->Info.NativePath());
     }
 
     inline std::optional<EntryInfo> GetEntryInfoImpl(const std::string& virtualPath) const
     {
         const EntryInfo fileInfo(AliasPathImpl(), BasePathImpl(), virtualPath);
-        const auto fileIt = m_Entries.find(fileInfo.VirtualPath());
-        if (fileIt == m_Entries.end()) {
+        const Entry* found = FindOrAdopt(fileInfo.VirtualPath());
+        if (found == nullptr) {
             return std::nullopt;
         }
 
-        const EntryInfo& entryInfo = fileIt->second.Info;
+        const EntryInfo& entryInfo = found->Info;
         if (entryInfo.IsFile() && fs::is_regular_file(entryInfo.NativePath())) {
             return entryInfo;
         }
@@ -597,6 +627,66 @@ private:
         }
 
         return std::nullopt;
+    }
+
+    /*
+     * The entry at a virtual path. A miss in the listing is checked against the disk once:
+     * a file or folder that is there (written by another process, or under an excluded
+     * path) is adopted into the listing, with its parent folders, and returned.
+     */
+    Entry* FindOrAdopt(const std::string& virtualPath) const
+    {
+        if (const auto it = m_Entries.find(virtualPath); it != m_Entries.end()) {
+            return &it->second;
+        }
+        if (!m_IsInitialized || virtualPath == AliasPathImpl() || !IsPathOnAlias(virtualPath)) {
+            return nullptr;
+        }
+        const EntryInfo probe(AliasPathImpl(), BasePathImpl(), virtualPath);
+        if (probe.VirtualPath() != virtualPath || probe.VirtualPath() == AliasPathImpl()) {
+            return nullptr;
+        }
+#ifdef VFSPP_DISABLE_STD_FILESYSTEM
+        const auto status = fs::status(probe.NativePath());
+#else
+        std::error_code statusError;
+        const auto status = fs::status(probe.NativePath(), statusError);
+        if (statusError) {
+            return nullptr;
+        }
+#endif
+        EntryType type = EntryType::File;
+        if (fs::is_regular_file(status)) {
+            type = EntryType::File;
+        } else if (fs::is_directory(status)) {
+            type = EntryType::Directory;
+        } else {
+            return nullptr;
+        }
+        const EntryInfo info(AliasPathImpl(), BasePathImpl(), virtualPath, type);
+        InsertMissingDirectoryEntries(info.VirtualPath());
+        return &m_Entries.emplace(info.VirtualPath(), Entry(info)).first->second;
+    }
+
+    /*
+     * Whether an alias-relative path (forward slashes, no leading slash) is one of the
+     * excluded paths or lies below one. The path "*" excludes everything: the listing
+     * stays empty and every path is resolved against the disk on demand.
+     */
+    bool IsExcluded(const std::string& relativePath) const
+    {
+        for (const std::string& excluded : m_ExcludedPaths) {
+            if (excluded.empty()) {
+                continue;
+            }
+            if (excluded == "*") {
+                return true;
+            }
+            if (relativePath == excluded || (relativePath.size() > excluded.size() && relativePath.compare(0, excluded.size(), excluded) == 0 && relativePath[excluded.size()] == '/')) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static bool IsDirectoryAccessible(const std::string& path)
@@ -686,7 +776,7 @@ private:
         return fs::remove(nativePath);
     }
 
-    void InsertMissingDirectoryEntries(const std::string& virtualPath, bool includeSelf = false)
+    void InsertMissingDirectoryEntries(const std::string& virtualPath, bool includeSelf = false) const
     {
         std::string currentPath = includeSelf ? virtualPath : ParentPath(virtualPath);
         std::vector<std::string> missingDirectories;
@@ -741,6 +831,9 @@ private:
         for (const auto& entry : fs::directory_iterator(basePath)) {
             const bool isDirectory = fs::is_directory(entry.status());
             EntryInfo entryInfo(aliasPath, BasePathImpl(), entry.path().string(), isDirectory ? EntryType::Directory : EntryType::File);
+            if (!m_ExcludedPaths.empty() && IsExcluded(entryInfo.FilePath())) {
+                continue;
+            }
             if (entryInfo.VirtualPath() != AliasPathImpl()) {
                 outEntries.emplace(entryInfo.VirtualPath(), Entry(entryInfo));
             }
@@ -788,7 +881,9 @@ private:
     
 private:
     mutable std::mutex m_Mutex;
-    std::unordered_map<std::string, Entry> m_Entries;
+    // Mutable: a lookup that misses the listing may adopt what it finds on the disk.
+    mutable std::unordered_map<std::string, Entry> m_Entries;
+    std::vector<std::string> m_ExcludedPaths;
     std::string m_AliasPath;
     std::string m_BasePath;
     bool m_ForceReadOnly = false;
